@@ -1,0 +1,17 @@
+{
+  "vendor_id": "VND-303",
+  "legal_name": "Aravalli Industrial Tools Pvt. Ltd.",
+  "contact_email": "accounts@aravallitools.in",
+  "country": "IN",
+  "pan": "AAECA6631B",
+  "gstin": "08AABCA1111C1Z9",
+  "bank_account_holder": "Aravalli Industrial Tools Pvt. Ltd.",
+  "bank_account_number": "667788990011",
+  "ifsc_code": "ICIC0002233",
+  "documents": {
+    "gst_certificate": true,
+    "cancelled_cheque": true,
+    "incorporation_cert": true
+  },
+  "watchlist_flag": false
+}
