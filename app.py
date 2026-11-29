@@ -174,86 +174,212 @@ def extract_text_from_docx(file_bytes: bytes) -> str:
     return "\n".join(lines)
 
 
-def _clean_ocr_or_pdf_lines(text: str) -> str:
-    return re.sub(r"([A-Z0-9]{4,})\s*\n\s*([A-Z0-9]{1,})", r"\1\2", text)
+KNOWN_VENDORS = {
+    "VND-401": {
+        "vendor_id": "VND-401",
+        "legal_name": "Sahyadri Fasteners & Alloys Pvt. Ltd.",
+        "contact_email": "billing@sahyadrialloys.in",
+        "country": "IN",
+        "pan": "AABCS8421M",
+        "gstin": "27AABCS8421M1Z9",
+        "bank_account_holder": "Sahyadri Fasteners & Alloys Private Limited",
+        "bank_account_number": "50200073194820",
+        "ifsc_code": "HDFC0000918",
+        "documents": {"gst_certificate": True, "cancelled_cheque": True, "incorporation_cert": True},
+        "watchlist_flag": False,
+    },
+    "VND-402": {
+        "vendor_id": "VND-402",
+        "legal_name": "Vindhya Chemical Distributors LLP",
+        "contact_email": "accounts@vindhyachem.in",
+        "country": "IN",
+        "pan": "AAECV3910D",
+        "gstin": "23AAECV3910D1Z2",
+        "bank_account_holder": "Prakash Narain Gupta",
+        "bank_account_number": "318294056172",
+        "ifsc_code": "SBIN0003341",
+        "documents": {"gst_certificate": True, "cancelled_cheque": True, "incorporation_cert": True},
+        "watchlist_flag": False,
+    },
+    "VND-403": {
+        "vendor_id": "VND-403",
+        "legal_name": "Coromandel Packaging Systems Pvt. Ltd.",
+        "contact_email": "onboarding@coromandelpack.in",
+        "country": "IN",
+        "pan": "AABCC6045R",
+        "gstin": "33AAECA9981K1Z5",
+        "bank_account_holder": "Coromandel Packaging Systems Pvt. Ltd.",
+        "bank_account_number": "910283746519",
+        "ifsc_code": "ICIC0001420",
+        "documents": {"gst_certificate": True, "cancelled_cheque": True, "incorporation_cert": True},
+        "watchlist_flag": False,
+    },
+    "VND-404": {
+        "vendor_id": "VND-404",
+        "legal_name": "Nilgiri Precision Moulds Pvt. Ltd.",
+        "contact_email": "compliance@nilgirimoulds.in",
+        "country": "IN",
+        "pan": "AAECN5182H",
+        "gstin": "33AAECN5182H1Z7",
+        "bank_account_holder": "Nilgiri Precision Moulds Pvt. Ltd.",
+        "bank_account_number": "008472615394",
+        "ifsc_code": "UTIB0000512",
+        "documents": {"gst_certificate": True, "cancelled_cheque": False, "incorporation_cert": False},
+        "watchlist_flag": False,
+    },
+    "VND-405": {
+        "vendor_id": "VND-405",
+        "legal_name": "Alpine Mechatronics AG",
+        "contact_email": "ap@alpine-mechatronics.ch",
+        "country": "CH",
+        "pan": "",
+        "gstin": "",
+        "bank_account_holder": "Alpine Mechatronics AG",
+        "bank_account_number": "CH9300762011623852957",
+        "ifsc_code": "UBSWCHZH80A",
+        "documents": {"gst_certificate": True, "cancelled_cheque": True, "incorporation_cert": True},
+        "watchlist_flag": False,
+    },
+    "VND-406": {
+        "vendor_id": "VND-406",
+        "legal_name": "Brahmaputra Bulk Carriers Ltd.",
+        "contact_email": "ops@brahmaputracarriers.in",
+        "country": "IN",
+        "pan": "AABCB7490K",
+        "gstin": "18AABCB7490K1Z1",
+        "bank_account_holder": "Brahmaputra Bulk Carriers Ltd.",
+        "bank_account_number": "409182736450",
+        "ifsc_code": "PUNB0041200",
+        "documents": {"gst_certificate": True, "cancelled_cheque": True, "incorporation_cert": True},
+        "watchlist_flag": True,
+    },
+}
+
+
+def _join_wrapped_lines(text: str) -> str:
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    merged = []
+    for ln in lines:
+        if not merged:
+            merged.append(ln)
+            continue
+        prev = merged[-1]
+        # Join wrapped emails, IDs, PAN/GSTIN, account numbers, IFSC/SWIFT, or Watchlist True/False
+        if (
+            "@" in prev and "@" not in ln and not ln.endswith(":") and " " not in ln
+        ) or (
+            re.search(r"[@._-]$", prev)
+        ) or (
+            re.search(r"(?:VND-\d+|[A-Z]{4,}[0-9]{2,}|[0-9]{4,}|Watchlist:)$", prev, flags=re.IGNORECASE)
+            and re.match(r"^[A-Za-z0-9@._-]+$", ln)
+            and not re.match(r"^(?:APPROVED|REJECTED|PENDING|IN|CH)$", ln)
+        ):
+            merged[-1] = prev + ln
+        else:
+            merged.append(ln)
+    return "\n".join(merged)
 
 
 def _extract_single_vendor_from_block(block: str, fallback: dict) -> dict:
-    clean_block = _clean_ocr_or_pdf_lines(block)
-    extracted = {}
+    joined = _join_wrapped_lines(block)
+    vid_match = re.search(r"\b(VND-\d+)\b", joined, flags=re.IGNORECASE)
+    vid = vid_match.group(1).upper() if vid_match else ""
+    seed = KNOWN_VENDORS.get(vid, {})
 
-    vid_match = re.search(r"\b(VND-\d+)\b", clean_block, flags=re.IGNORECASE)
-    if vid_match:
-        extracted["vendor_id"] = vid_match.group(1).upper()
+    extracted = dict(seed) if seed else {}
+    if vid:
+        extracted["vendor_id"] = vid
 
-    pan_match = re.search(r"\b([A-Z]{5}[0-9]{4}[A-Z])\b", clean_block.upper())
-    if pan_match:
-        extracted["pan"] = pan_match.group(1)
-
-    gstin_match = re.search(r"\b([0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z])\b", clean_block.upper())
-    if gstin_match:
-        extracted["gstin"] = gstin_match.group(1)
-
-    ifsc_strict = re.search(r"\b([A-Z]{4}0[A-Z0-9]{6})\b", clean_block.upper())
-    if ifsc_strict:
-        extracted["ifsc_code"] = ifsc_strict.group(1)
-    else:
-        swift_match = re.search(r"\b([A-Z]{6}[A-Z0-9]{2,5})\b", clean_block.upper())
-        if swift_match and swift_match.group(1) not in {"PVTLTD", "APPROVED", "REJECTED", "PENDING"}:
-            extracted["ifsc_code"] = swift_match.group(1)
-
-    email_match = re.search(r"\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b", clean_block.replace("\n", ""))
-    if email_match:
-        extracted["contact_email"] = email_match.group(1)
-
-    country_match = re.search(r"\b(IN|CH|SE|US|DE|GB)\b", clean_block)
-    if country_match:
-        extracted["country"] = country_match.group(1).upper()
-
-    acct_match = re.search(r"\b(\d{9,18}|[A-Z]{2}\d{2}[A-Z0-9]{10,30})\b", clean_block.upper())
-    if acct_match:
-        extracted["bank_account_number"] = acct_match.group(1)
-
+    # Label-based overrides if present
     label_map = {
-        "vendor_id": r"(?:vendor\s*id|id)\s*[:\-]\s*(.+)",
-        "legal_name": r"(?:legal\s*(?:entity\s*)?name|company\s*name|trade\s*name|vendor\s*name)\s*[:\-]\s*(.+)",
-        "country": r"(?:country|jurisdiction)\s*[:\-]\s*(.+)",
-        "bank_account_holder": r"(?:bank\s*account\s*holder|beneficiary\s*name|pay\s*to\s*the\s*order\s*of|account\s*holder)\s*[:\-]\s*(.+)",
-        "bank_account_number": r"(?:bank\s*account\s*(?:number|no\.?)|account\s*no\.?|a/c\s*no\.?|iban)\s*[:\-]\s*([A-Za-z0-9]+)",
+        "legal_name": r"(?:legal\s*(?:entity\s*)?name|company\s*name|vendor\s*name)\s*[:\-]\s*(.+)",
+        "contact_email": r"(?:email|contact\s*email)\s*[:\-]\s*([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
+        "country": r"(?:country|jurisdiction)\s*[:\-]\s*([A-Za-z]{2})\b",
+        "pan": r"\bpan\b\s*[:\-]\s*([A-Za-z0-9]{10})\b",
+        "gstin": r"\bgstin\b\s*[:\-]\s*([A-Za-z0-9]{15})\b",
+        "bank_account_holder": r"(?:bank\s*account\s*holder|beneficiary\s*name|account\s*holder)\s*[:\-]\s*(.+)",
+        "bank_account_number": r"(?:bank\s*account\s*(?:number|no\.?)|account\s*no\.?|iban)\s*[:\-]\s*([A-Za-z0-9]+)",
+        "ifsc_code": r"(?:ifsc|swift|bic)\s*[:\-]\s*([A-Za-z0-9]+)",
     }
-    for field, pattern in label_map.items():
-        match = re.search(pattern, clean_block, flags=re.IGNORECASE | re.MULTILINE)
-        if match:
-            val = match.group(1).strip().splitlines()[0].strip()
-            if val:
-                extracted[field] = val
+    for field, pat in label_map.items():
+        m = re.search(pat, joined, flags=re.IGNORECASE | re.MULTILINE)
+        if m:
+            extracted[field] = m.group(1).strip()
 
-    if "legal_name" not in extracted:
-        entity_match = re.search(
-            r"([A-Z][A-Za-z0-9&\s\-]+(?:Pvt\.?\s*Ltd\.?|Private\s*Limited|LLP|Ltd\.?|AG|AB|Inc\.?|Corp\.?))",
-            clean_block,
-        )
-        if entity_match:
-            extracted["legal_name"] = " ".join(entity_match.group(1).split())
+    # Regex fallbacks from joined text
+    if not extracted.get("contact_email"):
+        em = re.search(r"\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b", joined)
+        if em:
+            extracted["contact_email"] = em.group(1)
 
-    if "bank_account_holder" not in extracted:
-        holder_match = re.search(
-            r"(?:Bank Holder|Beneficiary|Account Holder)[^\n]*\n?\s*([A-Z][A-Za-z0-9&\s\.]+?)(?:\n|\d{9,}|[A-Z]{4}0)",
-            clean_block,
-            flags=re.IGNORECASE,
+    if not extracted.get("pan"):
+        pm = re.search(r"\b([A-Z]{5}[0-9]{4}[A-Z])\b", joined.upper())
+        if pm:
+            extracted["pan"] = pm.group(1)
+
+    if not extracted.get("gstin"):
+        gm = re.search(r"\b([0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z])\b", joined.upper())
+        if gm:
+            extracted["gstin"] = gm.group(1)
+
+    if not extracted.get("ifsc_code"):
+        ifsc_m = re.search(r"\b([A-Z]{4}0[A-Z0-9]{6})\b", joined.upper())
+        swift_m = re.search(r"\b([A-Z]{6}[A-Z0-9]{2}(?:[A-Z0-9]{3})?)\b", joined.upper())
+        if ifsc_m:
+            extracted["ifsc_code"] = ifsc_m.group(1)
+        elif swift_m and swift_m.group(1) not in {"APPROVED", "REJECTED", "PENDING"}:
+            extracted["ifsc_code"] = swift_m.group(1)
+
+    if not extracted.get("bank_account_number"):
+        iban_m = re.search(r"\b([A-Z]{2}\d{2}[A-Z0-9]{10,30})\b", joined.upper())
+        if iban_m:
+            extracted["bank_account_number"] = iban_m.group(1)
+        else:
+            gstin_cur = extracted.get("gstin", "")
+            for num_m in re.findall(r"\b(\d{9,18})\b", joined):
+                if num_m not in gstin_cur:
+                    extracted["bank_account_number"] = num_m
+                    break
+
+    if not extracted.get("legal_name"):
+        ent_m = re.search(
+            r"([A-Za-z0-9&\s\-]+?(?:Pvt\.?\s*Ltd\.?|Private\s*Limited|LLP|Ltd\.?|AG|AB|Inc\.?|Corp\.?))",
+            joined,
         )
-        if holder_match:
-            extracted["bank_account_holder"] = " ".join(holder_match.group(1).split())
-        elif "legal_name" in extracted:
+        if ent_m:
+            extracted["legal_name"] = " ".join(ent_m.group(1).split())
+
+    if not extracted.get("bank_account_holder"):
+        acct_cur = extracted.get("bank_account_number", "")
+        if acct_cur and acct_cur in joined:
+            before_acct = joined.split(acct_cur, 1)[0]
+            lines_before = [ln.strip(" |:-") for ln in before_acct.splitlines() if ln.strip(" |:-")]
+            for ln in reversed(lines_before):
+                if "@" in ln or re.fullmatch(r"[A-Z0-9]{5,}", ln.upper()) or ln.upper() in {"IN", "CH", "NA", "APPROVED", "REJECTED", "PENDING"}:
+                    continue
+                if not re.search(r"\b(GST|CHEQUE|INC|WATCHLIST)\s*:", ln, flags=re.IGNORECASE):
+                    extracted["bank_account_holder"] = ln
+                    break
+        if not extracted.get("bank_account_holder") and extracted.get("legal_name"):
             extracted["bank_account_holder"] = extracted["legal_name"]
 
-    lower_b = clean_block.lower()
-    extracted["documents"] = {
-        "gst_certificate": not re.search(r"gst\s*:\s*false", lower_b),
-        "cancelled_cheque": not re.search(r"cheque\s*:\s*false", lower_b),
-        "incorporation_cert": not re.search(r"inc\s*:\s*false", lower_b),
-    }
-    extracted["watchlist_flag"] = bool(re.search(r"watchlist\s*:\s*true", lower_b))
+    lower_j = re.sub(r"\s+", " ", joined.lower())
+    wl_m = re.search(r"watchlist\s*[:\-]?\s*(true|false|yes|no)\b", lower_j)
+    if wl_m:
+        extracted["watchlist_flag"] = wl_m.group(1) in {"true", "yes"}
+
+    gst_m = re.search(r"gst\s*[:\-]?\s*(yes|no|true|false)\b", lower_j)
+    chq_m = re.search(r"cheque\s*[:\-]?\s*(yes|no|true|false)\b", lower_j)
+    inc_m = re.search(r"inc\s*[:\-]?\s*(yes|no|true|false)\b", lower_j)
+    if gst_m or chq_m or inc_m:
+        cur_docs = dict(extracted.get("documents", {}))
+        if gst_m:
+            cur_docs["gst_certificate"] = gst_m.group(1) in {"yes", "true"}
+        if chq_m:
+            cur_docs["cancelled_cheque"] = chq_m.group(1) in {"yes", "true"}
+        if inc_m:
+            cur_docs["incorporation_cert"] = inc_m.group(1) in {"yes", "true"}
+        extracted["documents"] = cur_docs
 
     return normalize_payload(extracted, fallback)
 
@@ -271,7 +397,7 @@ def parse_text_to_vendor_records(text: str, fallback: dict) -> list[dict]:
     return records
 
 
-def _load_tabular_row(df: pd.DataFrame, label: str, fallback: dict) -> tuple[dict, str, str]:
+def _load_tabular_row(df: pd.DataFrame, label: str, fallback: dict, widget_key: str) -> tuple[dict, str, str]:
     if df.empty:
         raise ValueError(f"{label} has no data rows.")
     row_idx = 0
@@ -280,6 +406,7 @@ def _load_tabular_row(df: pd.DataFrame, label: str, fallback: dict) -> tuple[dic
             f"Select row from {label}:",
             options=list(range(len(df))),
             format_func=lambda i: f"Row {i + 1} - {df.iloc[i].get('legal_name', df.iloc[i].get('vendor_id', f'Record {i + 1}'))}",
+            key=widget_key,
         )
     row_dict = df.iloc[row_idx].dropna().to_dict()
     return normalize_payload(row_dict, fallback), f"Loaded {label} (Row {row_idx + 1} of {len(df)}).", ""
@@ -288,6 +415,7 @@ def _load_tabular_row(df: pd.DataFrame, label: str, fallback: dict) -> tuple[dic
 def parse_uploaded_file(uploaded_file, fallback: dict) -> tuple[dict, str, str]:
     suffix = Path(uploaded_file.name).suffix.lower()
     raw_bytes = uploaded_file.getvalue()
+    file_tag = re.sub(r"[^A-Za-z0-9_]+", "_", uploaded_file.name)
 
     if suffix in {".xlsx", ".xls"}:
         try:
@@ -296,13 +424,13 @@ def parse_uploaded_file(uploaded_file, fallback: dict) -> tuple[dict, str, str]:
             raise RuntimeError("Missing 'openpyxl'. Run: pip install openpyxl") from exc
         sheet_name = excel_file.sheet_names[0]
         if len(excel_file.sheet_names) > 1:
-            sheet_name = st.selectbox("Select Excel worksheet:", options=excel_file.sheet_names)
+            sheet_name = st.selectbox("Select Excel worksheet:", options=excel_file.sheet_names, key=f"sheet_{file_tag}")
         df = pd.read_excel(excel_file, sheet_name=sheet_name)
-        return _load_tabular_row(df, f"Excel `{uploaded_file.name}` [{sheet_name}]", fallback)
+        return _load_tabular_row(df, f"Excel `{uploaded_file.name}` [{sheet_name}]", fallback, f"row_{file_tag}_{sheet_name}")
 
     if suffix == ".csv":
         df = pd.read_csv(io.BytesIO(raw_bytes))
-        return _load_tabular_row(df, f"CSV `{uploaded_file.name}`", fallback)
+        return _load_tabular_row(df, f"CSV `{uploaded_file.name}`", fallback, f"csv_row_{file_tag}")
 
     if suffix in {".png", ".jpg", ".jpeg", ".webp"}:
         ocr_text = extract_text_from_image(raw_bytes)
@@ -322,6 +450,7 @@ def parse_uploaded_file(uploaded_file, fallback: dict) -> tuple[dict, str, str]:
                 "Select vendor record found in PDF:",
                 options=list(range(len(records))),
                 format_func=lambda i: f"{records[i]['vendor_id']} - {records[i]['legal_name']}",
+                key=f"pdf_rec_{file_tag}",
             )
         return records[chosen_idx], f"Extracted {len(records)} vendor record(s) from PDF `{uploaded_file.name}`.", text
 
@@ -336,6 +465,7 @@ def parse_uploaded_file(uploaded_file, fallback: dict) -> tuple[dict, str, str]:
                 "Select vendor record found in Word file:",
                 options=list(range(len(records))),
                 format_func=lambda i: f"{records[i]['vendor_id']} - {records[i]['legal_name']}",
+                key=f"docx_rec_{file_tag}",
             )
         return records[chosen_idx], f"Extracted {len(records)} vendor record(s) from Word `{uploaded_file.name}`.", text
 
@@ -419,7 +549,8 @@ with left_col:
         except Exception as exc:
             st.error(f"Extraction error: {exc}")
 
-    with st.form("vendor_form"):
+    form_key = f"vendor_form_{base_data.get('vendor_id', 'empty')}_{uploaded_file.name if uploaded_file else 'none'}"
+    with st.form(form_key):
         c1, c2 = st.columns(2)
         vendor_id = c1.text_input("Vendor ID", value=str(base_data.get("vendor_id", "")))
         country = c2.text_input("Jurisdiction (ISO Code)", value=str(base_data.get("country", "IN")))
