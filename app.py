@@ -56,6 +56,16 @@ ARCHIVE_DIR = Path("saved_runs")
 ARCHIVE_DIR.mkdir(exist_ok=True)
 
 
+def _clean_email_draft(draft: str) -> str:
+    cleaned = re.sub(r"\s*\[Readiness Score:[^\]]*\]", "", str(draft or ""), flags=re.IGNORECASE)
+    lines = [
+        ln
+        for ln in cleaned.splitlines()
+        if not re.search(r"\b(?:readiness\s*score|score)\s*[:\-]\s*\d+\s*/\s*100\b", ln, flags=re.IGNORECASE)
+    ]
+    return "\n".join(lines).strip()
+
+
 def _format_history_rows(history: list[dict]) -> list[dict]:
     return [
         {
@@ -648,7 +658,7 @@ with right_col:
 
         if latest.get("email_draft"):
             st.markdown("**Automated Vendor Communication Output**")
-            st.text_area("Generated Email Draft", value=latest["email_draft"], height=205)
+            st.text_area("Generated Email Draft", value=_clean_email_draft(latest["email_draft"]), height=205)
     else:
         st.info("Upload an Excel, CSV, Word, PDF, Image, or JSON file or fill the form on the left, then click **Execute Compliance Verification**.")
 
