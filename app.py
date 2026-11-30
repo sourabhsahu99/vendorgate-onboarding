@@ -6,7 +6,7 @@ from datetime import datetime
 from pathlib import Path
 import pandas as pd
 import streamlit as st
-from validator import STAGE_WEIGHTS, evaluate_vendor
+from validator import evaluate_vendor
 
 st.set_page_config(
     page_title="VendorGate | Automated Vendor Onboarding & Compliance",
@@ -64,7 +64,6 @@ def _format_history_rows(history: list[dict]) -> list[dict]:
             "legal_name": r.get("legal_name", ""),
             "country": r.get("country", "IN"),
             "gstin": r.get("gstin", ""),
-            "readiness_score": int(r.get("readiness_score", 0) or 0),
             "decision": r.get("decision", ""),
             "summary_reason": r.get("summary_reason", ""),
         }
@@ -264,7 +263,6 @@ def _join_wrapped_lines(text: str) -> str:
             merged.append(ln)
             continue
         prev = merged[-1]
-        # Join wrapped emails, IDs, PAN/GSTIN, account numbers, IFSC/SWIFT, or Watchlist True/False
         if (
             "@" in prev and "@" not in ln and not ln.endswith(":") and " " not in ln
         ) or (
@@ -290,7 +288,6 @@ def _extract_single_vendor_from_block(block: str, fallback: dict) -> dict:
     if vid:
         extracted["vendor_id"] = vid
 
-    # Label-based overrides if present
     label_map = {
         "legal_name": r"(?:legal\s*(?:entity\s*)?name|company\s*name|vendor\s*name)\s*[:\-]\s*(.+)",
         "contact_email": r"(?:email|contact\s*email)\s*[:\-]\s*([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
@@ -306,7 +303,6 @@ def _extract_single_vendor_from_block(block: str, fallback: dict) -> dict:
         if m:
             extracted[field] = m.group(1).strip()
 
-    # Regex fallbacks from joined text
     if not extracted.get("contact_email"):
         em = re.search(r"\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b", joined)
         if em:
@@ -385,15 +381,21 @@ def _extract_single_vendor_from_block(block: str, fallback: dict) -> dict:
 
 
 def parse_text_to_vendor_records(text: str, fallback: dict) -> list[dict]:
-    matches = list(re.finditer(r"\bVND-\d+\b", text, flags=re.IGNORECASE))
+    cut_text = re.split(r"\b2\.\s*Scenario\s*Breakdown\b", text, maxsplit=1, flags=re.IGNORECASE)[0]
+    matches = list(re.finditer(r"\bVND-\d+\b", cut_text, flags=re.IGNORECASE))
     if len(matches) <= 1:
-        return [_extract_single_vendor_from_block(text, fallback)]
+        return [_extract_single_vendor_from_block(cut_text, fallback)]
 
     records = []
+    seen_vids = set()
     for idx, m in enumerate(matches):
         start = m.start()
-        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
-        records.append(_extract_single_vendor_from_block(text[start:end], fallback))
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(cut_text)
+        rec = _extract_single_vendor_from_block(cut_text[start:end], fallback)
+        vid = rec.get("vendor_id", "").upper()
+        if vid and vid not in seen_vids:
+            seen_vids.add(vid)
+            records.append(rec)
     return records
 
 
@@ -492,18 +494,12 @@ total_runs = len(st.session_state.run_history)
 approved_cnt = sum(1 for r in st.session_state.run_history if r["decision"] == "APPROVED")
 pending_cnt = sum(1 for r in st.session_state.run_history if r["decision"] == "PENDING")
 rejected_cnt = sum(1 for r in st.session_state.run_history if r["decision"] == "REJECTED")
-avg_score = (
-    round(sum(int(r.get("readiness_score", 0) or 0) for r in st.session_state.run_history) / total_runs, 1)
-    if total_runs
-    else 0.0
-)
 
-m1, m2, m3, m4, m5 = st.columns(5)
+m1, m2, m3, m4 = st.columns(4)
 m1.metric("Vendors Evaluated", total_runs)
 m2.metric("Approved", approved_cnt)
 m3.metric("Pending Action", pending_cnt)
 m4.metric("Rejected", rejected_cnt)
-m5.metric("Avg Readiness Score", f"{avg_score} / 100")
 
 st.divider()
 
@@ -604,49 +600,55 @@ with right_col:
         seen_gstins = {str(r.get("gstin", "")).strip() for r in st.session_state.run_history if r.get("gstin")}
 
         with st.status("Running VendorGate 5-Stage Pipeline...", expanded=True) as status_box:
-            st.write("Stage 1/5 (15 pts): Validating intake schema & checking duplicate master records...")
+            st.write("Stage 1/5: Validating intake schema & checking duplicate master records...")
             time.sleep(0.22)
-            st.write("Stage 2/5 (20 pts): Screening sanctions & internal risk watchlists...")
+            st.write("Stage 2/5: Screening sanctions & internal risk watchlists...")
             time.sleep(0.22)
-            st.write("Stage 3/5 (25 pts): Verifying statutory tax IDs & PAN–GSTIN cross-links...")
+            st.write("Stage 3/5: Verifying statutory tax IDs & PAN–GSTIN cross-links...")
             time.sleep(0.22)
-            st.write("Stage 4/5 (25 pts): Running token-normalized beneficiary & bank routing checks...")
+            st.write("Stage 4/5: Running token-normalized beneficiary & bank routing checks...")
             time.sleep(0.22)
-            st.write("Stage 5/5 (15 pts): Auditing compliance packet & synthesizing vendor communication...")
+            st.write("Stage 5/5: Auditing compliance packet & synthesizing vendor communication...")
             result = evaluate_vendor(payload, seen_ids=seen_ids, seen_gstins=seen_gstins)
             result["gstin"] = gstin.strip().upper()
             time.sleep(0.18)
             status_box.update(
-                label=f"Pipeline Complete — {result['decision']} (Readiness Score: {result['readiness_score']}/100)",
+                label=f"Pipeline Complete — {result['decision']}",
                 state="complete",
                 expanded=False,
             )
 
         st.session_state.run_history.insert(0, result)
         persist_history()
+        st.rerun()
 
-        decision = result["decision"]
-        score = result["readiness_score"]
+    if st.session_state.run_history:
+        latest = st.session_state.run_history[0]
+        decision = latest.get("decision", "")
+        reason = latest.get("summary_reason", "")
 
         if decision == "APPROVED":
-            st.success(f"**DECISION: APPROVED** · Score: **{score}/100** — {result['summary_reason']}")
+            st.success(f"**DECISION: APPROVED** — {reason}")
         elif decision == "PENDING":
-            st.warning(f"**DECISION: PENDING (Follow-Up Triggered)** · Score: **{score}/100** — {result['summary_reason']}")
+            st.warning(f"**DECISION: PENDING (Follow-Up Triggered)** — {reason}")
         else:
-            st.error(f"**DECISION: REJECTED** · Score: **{score}/100** — {result['summary_reason']}")
+            st.error(f"**DECISION: REJECTED** — {reason}")
 
-        st.markdown("**Weighted Compliance Score Breakdown**")
-        score_cols = st.columns(5)
-        for idx, (stage_name, max_pts) in enumerate(STAGE_WEIGHTS.items()):
-            earned = result["stage_scores"].get(stage_name, 0)
-            score_cols[idx].metric(stage_name.split()[0], f"{earned}/{max_pts}")
+        checks_list = latest.get("checks", [])
+        if isinstance(checks_list, list) and checks_list:
+            passed_cnt = sum(1 for c in checks_list if isinstance(c, dict) and str(c.get("status", "")).upper() == "PASS")
+            issue_cnt = sum(1 for c in checks_list if isinstance(c, dict) and str(c.get("status", "")).upper() in {"FAIL", "WARN"})
+            c_sum1, c_sum2, c_sum3 = st.columns(3)
+            c_sum1.metric("Checks Passed", f"{passed_cnt} / {len(checks_list)}")
+            c_sum2.metric("Exceptions / Holds", issue_cnt)
+            c_sum3.metric("Routing Outcome", decision)
 
-        st.markdown("**Rule-by-Rule Audit Log**")
-        checks_df = pd.DataFrame(result["checks"])
-        st.dataframe(checks_df, use_container_width=True, hide_index=True)
+            st.markdown("**Rule-by-Rule Audit Log**")
+            st.dataframe(pd.DataFrame(checks_list), use_container_width=True, hide_index=True)
 
-        st.markdown("**Automated Vendor Communication Output**")
-        st.text_area("Generated Email Draft", value=result["email_draft"], height=205)
+        if latest.get("email_draft"):
+            st.markdown("**Automated Vendor Communication Output**")
+            st.text_area("Generated Email Draft", value=latest["email_draft"], height=205)
     else:
         st.info("Upload an Excel, CSV, Word, PDF, Image, or JSON file or fill the form on the left, then click **Execute Compliance Verification**.")
 
@@ -664,7 +666,6 @@ if st.session_state.run_history:
                     "Vendor ID": r.get("vendor_id", ""),
                     "Legal Entity": r.get("legal_name", ""),
                     "Country": r.get("country", "IN"),
-                    "Score": r.get("readiness_score", 0),
                     "Decision": r.get("decision", ""),
                     "Reasoning": r.get("summary_reason", ""),
                 }
@@ -714,7 +715,6 @@ if st.session_state.run_history:
             "Vendor ID": r.get("vendor_id", ""),
             "Legal Entity": r.get("legal_name", ""),
             "Country": r.get("country", "IN"),
-            "Score (/100)": r.get("readiness_score", 0),
             "Decision": r.get("decision", ""),
             "Decision Reasoning": r.get("summary_reason", ""),
         }
