@@ -1,377 +1,560 @@
+import io
+import json
+import os
 import re
-from datetime import datetime
+from pathlib import Path
 
-# Valid Indian GST State/UT codes (01 to 38)
-VALID_STATE_CODES = {f"{i:02d}" for i in range(1, 39)}
+import pandas as pd
+import streamlit as st
 
-# Structural verification patterns
-PAN_REGEX = re.compile(r"^[A-Z]{5}[0-9]{4}[A-Z]$")
-GSTIN_REGEX = re.compile(r"^[0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z]$")
-IFSC_REGEX = re.compile(r"^[A-Z]{4}0[A-Z0-9]{6}$")
-EMAIL_REGEX = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+from validator import (
+    ASSUMPTIONS_AND_LIMITATIONS,
+    DECISION_POLICY_TABLE,
+    POLICY_STAGES,
+    stream_vendor_evaluation,
+)
 
-# Weighted compliance scoring model (Total = 100 points)
-STAGE_WEIGHTS = {
-    "Intake & Deduplication": 15,
-    "Risk Screening": 20,
-    "Tax Verification": 25,
-    "Bank Verification": 25,
-    "Document Completeness": 15,
+st.set_page_config(
+    page_title="VendorGate | Vendor Onboarding",
+    page_icon="🛡️",
+    layout="wide",
+)
+
+st.markdown(
+    """
+    <style>
+    .block-container { padding-top: 1.35rem; padding-bottom: 2.2rem; }
+    .vg-header {
+        background: #0f172a;
+        color: #f8fafc;
+        padding: 1.15rem 1.45rem;
+        border-radius: 10px;
+        border-left: 4px solid #38bdf8;
+        margin-bottom: 1rem;
+    }
+    .vg-header h2 { margin: 0; font-size: 1.5rem; font-weight: 700; }
+    .vg-header p { margin: 0.25rem 0 0 0; color: #cbd5e1; font-size: 0.9rem; }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
+DEFAULT_BASE_DATA = {
+    "vendor_id": "",
+    "legal_name": "",
+    "contact_email": "",
+    "country": "IN",
+    "pan": "",
+    "gstin": "",
+    "bank_account_holder": "",
+    "bank_account_number": "",
+    "ifsc_code": "",
+    "documents": {
+        "gst_certificate": False,
+        "cancelled_cheque": False,
+        "incorporation_cert": False,
+    },
+    "watchlist_flag": False,
 }
 
+APP_DIR = Path(__file__).resolve().parent
+HISTORY_JSON_FILE = APP_DIR / "runs_history.json"
+LEGACY_CSV_FILE = APP_DIR / "runs_log.csv"
 
-def normalize_entity_name(name: str) -> str:
-    """Standardizes corporate suffixes and punctuation for deterministic entity matching."""
-    if not name:
+
+def get_gemini_api_key() -> str:
+    env_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if env_key:
+        return env_key
+    try:
+        secret_val = st.secrets.get("GEMINI_API_KEY", "")
+        return str(secret_val).strip()
+    except Exception:
         return ""
-    cleaned = name.lower()
-    cleaned = re.sub(r"[^a-z0-9\s]", " ", cleaned)
-    replacements = {
-        "private limited": "pvt ltd",
-        "pvt ltd": "pvt ltd",
-        "limited": "ltd",
-        "llp": "llp",
-        "industries": "ind",
-        "solutions": "sol",
-        "technologies": "tech",
-        "enterprises": "ent",
-    }
-    for full, short in replacements.items():
-        cleaned = re.sub(rf"\b{full}\b", short, cleaned)
-    return " ".join(cleaned.split())
 
 
-def names_match(legal_name: str, bank_holder_name: str) -> tuple[bool, float]:
-    """Computes token-overlap similarity after stripping standard legal entity suffixes."""
-    norm_legal = normalize_entity_name(legal_name)
-    norm_bank = normalize_entity_name(bank_holder_name)
-
-    if not norm_legal or not norm_bank:
-        return False, 0.0
-    if norm_legal == norm_bank:
-        return True, 1.0
-
-    suffixes = {"pvt", "ltd", "llp", "co", "inc", "corp", "the", "and"}
-    tokens_legal = set(norm_legal.split()) - suffixes
-    tokens_bank = set(norm_bank.split()) - suffixes
-
-    if not tokens_legal or not tokens_bank:
-        return False, 0.0
-
-    overlap = len(tokens_legal & tokens_bank) / max(len(tokens_legal), len(tokens_bank))
-    return overlap >= 0.8, round(overlap, 2)
+def _format_history_rows(history: list[dict]) -> list[dict]:
+    return [
+        {
+            "timestamp": r.get("timestamp", ""),
+            "vendor_id": r.get("vendor_id", ""),
+            "legal_name": r.get("legal_name", ""),
+            "country": r.get("country", "IN"),
+            "gstin": r.get("gstin", ""),
+            "decision": r.get("decision", ""),
+            "summary_reason": r.get("summary_reason", ""),
+        }
+        for r in history
+    ]
 
 
-def generate_vendor_communication(status: str, vendor: dict, checks: list[dict], readiness_score: int) -> str:
-    """Drafts an actionable, audit-backed response to the vendor."""
-    contact = vendor.get("contact_email", "vendor@example.com")
-    name = vendor.get("legal_name", "Vendor")
-    vid = vendor.get("vendor_id", "N/A")
+def _load_history_from_disk() -> list[dict]:
+    if HISTORY_JSON_FILE.exists():
+        try:
+            data = json.loads(HISTORY_JSON_FILE.read_text(encoding="utf-8"))
+            if isinstance(data, list):
+                return [item for item in data if isinstance(item, dict)]
+        except Exception:
+            pass
+    return []
 
-    actionable_items = [c for c in checks if c["status"] != "PASS"]
-    bullet_lines = "\n".join(f"- [{c['stage']} | {c['category']}] {c['detail']}" for c in actionable_items)
 
-    if status == "APPROVED":
-        return (
-            f"To: {contact}\n"
-            f"Subject: Vendor Onboarding Approved — {name} ({vid})\n\n"
-            f"Dear {name} Team,\n\n"
-            f"Your vendor onboarding packet ({vid}) has cleared all compliance, tax, and banking controls "
-            f"(Readiness Score: {readiness_score}/100). Your profile is now active in our procurement master "
-            f"for Purchase Order issuance and invoice settlement.\n\n"
-            f"Regards,\nVendor Operations & Procurement Controls"
+if "run_history" not in st.session_state:
+    st.session_state.run_history = _load_history_from_disk()
+
+
+def persist_history():
+    if st.session_state.run_history:
+        HISTORY_JSON_FILE.write_text(
+            json.dumps(st.session_state.run_history, indent=2, default=str),
+            encoding="utf-8",
         )
-
-    if status == "PENDING":
-        return (
-            f"To: {contact}\n"
-            f"Subject: Action Required: Complete Vendor Onboarding Packet — {name} ({vid})\n\n"
-            f"Dear {name} Team,\n\n"
-            f"We completed an initial compliance review of your submission ({vid}) [Readiness Score: {readiness_score}/100]. "
-            f"Before we can activate your vendor code, please resolve the following item(s):\n\n"
-            f"{bullet_lines}\n\n"
-            f"Please reply with the requested documents or clarifications so we can finalize activation.\n\n"
-            f"Regards,\nVendor Operations & Procurement Controls"
-        )
-
-    return (
-        f"To: {contact}\n"
-        f"Subject: Vendor Onboarding Rejected — Compliance Control Exception ({vid})\n\n"
-        f"Dear {name} Team,\n\n"
-        f"We are unable to onboard your vendor profile ({vid}) [Readiness Score: {readiness_score}/100] "
-        f"due to the following critical verification failure(s):\n\n"
-        f"{bullet_lines}\n\n"
-        f"For payment fraud prevention and statutory tax compliance, beneficiary banking details and tax IDs "
-        f"must match your registered legal entity. Please submit a corrected packet if this was entered in error.\n\n"
-        f"Regards,\nVendor Operations & Procurement Controls"
-    )
-
-
-def evaluate_vendor(payload: dict, seen_ids: set[str] | None = None, seen_gstins: set[str] | None = None) -> dict:
-    """
-    Executes multi-stage vendor onboarding verification with weighted readiness scoring.
-    Outputs decision ('APPROVED' | 'PENDING' | 'REJECTED'), score breakdown, audit trail, and vendor email.
-    """
-    seen_ids = seen_ids or set()
-    seen_gstins = seen_gstins or set()
-
-    checks = []
-    hard_reject_reasons = []
-    pending_reasons = []
-
-    vendor_id = str(payload.get("vendor_id", "")).strip()
-    legal_name = str(payload.get("legal_name", "")).strip()
-    contact_email = str(payload.get("contact_email", "")).strip()
-    country = str(payload.get("country", "IN")).strip().upper()
-    pan = str(payload.get("pan", "")).strip().upper()
-    gstin = str(payload.get("gstin", "")).strip().upper()
-    bank_holder = str(payload.get("bank_account_holder", "")).strip()
-    account_num = str(payload.get("bank_account_number", "")).strip()
-    ifsc = str(payload.get("ifsc_code", "")).strip().upper()
-    docs = payload.get("documents") or {}
-    watchlist_flag = bool(payload.get("watchlist_flag", False))
-
-    # Stage 1: Intake & Deduplication (15 pts)
-    stage_1_score = 15
-    if not legal_name or not vendor_id:
-        msg = "Missing mandatory vendor identifier (vendor_id) or legal entity name."
-        checks.append({"stage": "Intake & Deduplication", "category": "Mandatory Fields", "status": "FAIL", "detail": msg})
-        hard_reject_reasons.append(msg)
-        stage_1_score = 0
+        pd.DataFrame(_format_history_rows(st.session_state.run_history)).to_csv(LEGACY_CSV_FILE, index=False)
     else:
-        checks.append({"stage": "Intake & Deduplication", "category": "Mandatory Fields", "status": "PASS", "detail": f"Vendor ID '{vendor_id}' and legal name '{legal_name}' verified."})
+        if HISTORY_JSON_FILE.exists():
+            HISTORY_JSON_FILE.unlink()
+        if LEGACY_CSV_FILE.exists():
+            LEGACY_CSV_FILE.unlink()
 
-    if contact_email and not EMAIL_REGEX.match(contact_email):
-        msg = f"Contact email '{contact_email}' has invalid syntax; requires valid AP contact."
-        checks.append({"stage": "Intake & Deduplication", "category": "Contact Email", "status": "WARN", "detail": msg})
-        pending_reasons.append(msg)
-        stage_1_score = max(0, stage_1_score - 5)
 
-    is_dup_id = bool(vendor_id and vendor_id in seen_ids)
-    is_dup_gst = bool(gstin and gstin != "NA" and gstin in seen_gstins)
-    if is_dup_id or is_dup_gst:
-        dup_bits = []
-        if is_dup_id:
-            dup_bits.append(f"Vendor ID '{vendor_id}'")
-        if is_dup_gst:
-            dup_bits.append(f"GSTIN '{gstin}'")
-        msg = f"Duplicate record detected for {' and '.join(dup_bits)}; held to prevent duplicate master entry."
-        checks.append({"stage": "Intake & Deduplication", "category": "Deduplication Guard", "status": "WARN", "detail": msg})
-        pending_reasons.append(msg)
-        stage_1_score = max(0, stage_1_score - 10)
-    else:
-        checks.append({"stage": "Intake & Deduplication", "category": "Deduplication Guard", "status": "PASS", "detail": "No prior duplicate Vendor ID or GSTIN found."})
+def _to_bool(val) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return False
+    return str(val).strip().lower() in {"true", "1", "1.0", "yes", "y", "attached", "present"}
 
-    # Stage 2: Risk & Watchlist Screening (20 pts)
-    stage_2_score = 20
-    if watchlist_flag:
-        msg = "Entity triggered a positive match on sanctions / internal risk watchlist."
-        checks.append({"stage": "Risk Screening", "category": "Sanctions & Risk", "status": "FAIL", "detail": msg})
-        hard_reject_reasons.append(msg)
-        stage_2_score = 0
-    else:
-        checks.append({"stage": "Risk Screening", "category": "Sanctions & Risk", "status": "PASS", "detail": "Cleared sanctions and internal risk screening."})
 
-    # Stage 3: Statutory Tax Verification (25 pts)
-    stage_3_score = 25
-    if country != "IN":
-        msg = f"Cross-border vendor ('{country}'): routed to manual international tax & W-8/KYC queue."
-        checks.append({"stage": "Tax Verification", "category": "Jurisdiction Routing", "status": "WARN", "detail": msg})
-        pending_reasons.append(msg)
-        stage_3_score = 12
-    else:
-        pan_valid = bool(PAN_REGEX.match(pan))
-        if not pan_valid:
-            msg = f"Malformed PAN '{pan}' (expected 5 letters + 4 digits + 1 letter, e.g., AABCA4175E)."
-            checks.append({"stage": "Tax Verification", "category": "PAN Structure", "status": "FAIL", "detail": msg})
-            hard_reject_reasons.append(msg)
-            stage_3_score -= 10
-        else:
-            checks.append({"stage": "Tax Verification", "category": "PAN Structure", "status": "PASS", "detail": f"PAN {pan} structure verified."})
+def _clean_str(val, default: str = "") -> str:
+    if val is None or (isinstance(val, float) and pd.isna(val)):
+        return default
+    s = str(val).strip()
+    return default if s.lower() == "nan" else s
 
-        gstin_valid = bool(GSTIN_REGEX.match(gstin))
-        state_code = gstin[:2] if len(gstin) >= 2 else ""
-        if not gstin_valid or state_code not in VALID_STATE_CODES:
-            msg = f"Invalid GSTIN '{gstin}' for jurisdiction IN (requires 15-char format with state code 01–38)."
-            checks.append({"stage": "Tax Verification", "category": "GSTIN Structure", "status": "FAIL", "detail": msg})
-            hard_reject_reasons.append(msg)
-            stage_3_score -= 10
-        else:
-            checks.append({"stage": "Tax Verification", "category": "GSTIN Structure", "status": "PASS", "detail": f"GSTIN {gstin} structure & state code ({state_code}) verified."})
 
-        if pan_valid and gstin_valid:
-            embedded_pan = gstin[2:12]
-            if embedded_pan != pan:
-                msg = f"Cross-field tax mismatch: PAN embedded in GSTIN ({embedded_pan}) != submitted PAN ({pan})."
-                checks.append({"stage": "Tax Verification", "category": "PAN–GSTIN Cross-Link", "status": "FAIL", "detail": msg})
-                hard_reject_reasons.append(msg)
-                stage_3_score = max(0, stage_3_score - 15)
-            else:
-                checks.append({"stage": "Tax Verification", "category": "PAN–GSTIN Cross-Link", "status": "PASS", "detail": "Embedded GSTIN PAN matches submitted PAN."})
+def normalize_payload(raw: dict, fallback: dict) -> dict:
+    norm_raw = {str(k).strip().lower().replace(" ", "_"): v for k, v in raw.items()}
+    docs_raw = norm_raw.get("documents") if isinstance(norm_raw.get("documents"), dict) else {}
 
-    # Stage 4: Banking & Beneficiary Control (25 pts)
-    stage_4_score = 25
-    name_ok, similarity = names_match(legal_name, bank_holder)
-    if not name_ok:
-        msg = f"Beneficiary mismatch: Bank holder ('{bank_holder}') != legal entity ('{legal_name}') [similarity: {similarity}]."
-        checks.append({"stage": "Bank Verification", "category": "Beneficiary Match", "status": "FAIL", "detail": msg})
-        hard_reject_reasons.append(msg)
-        stage_4_score -= 15
-    else:
-        checks.append({"stage": "Bank Verification", "category": "Beneficiary Match", "status": "PASS", "detail": f"Beneficiary matches legal entity (similarity: {similarity})."})
-
-    if country == "IN":
-        if not IFSC_REGEX.match(ifsc) or not (9 <= len(account_num) <= 18 and account_num.isdigit()):
-            msg = f"Invalid domestic bank coordinates (IFSC: '{ifsc}', Account digits: {len(account_num)})."
-            checks.append({"stage": "Bank Verification", "category": "Account & IFSC", "status": "FAIL", "detail": msg})
-            hard_reject_reasons.append(msg)
-            stage_4_score = max(0, stage_4_score - 10)
-        else:
-            checks.append({"stage": "Bank Verification", "category": "Account & IFSC", "status": "PASS", "detail": f"IFSC {ifsc} and account number length verified."})
-    else:
-        if not account_num.strip() or not ifsc.strip():
-            msg = "Missing IBAN/account number or SWIFT/BIC routing code."
-            checks.append({"stage": "Bank Verification", "category": "SWIFT / IBAN", "status": "WARN", "detail": msg})
-            pending_reasons.append(msg)
-            stage_4_score = max(0, stage_4_score - 10)
-        else:
-            checks.append({"stage": "Bank Verification", "category": "SWIFT / IBAN", "status": "PASS", "detail": "International IBAN and SWIFT/BIC provided for treasury verification."})
-
-    # Stage 5: Document Completeness (15 pts)
-    required_docs = {
-        "gst_certificate": "GST Registration Certificate",
-        "cancelled_cheque": "Cancelled Cheque / Bank Mandate Letter",
-        "incorporation_cert": "Certificate of Incorporation / Business Proof",
+    merged_docs = {
+        "gst_certificate": _to_bool(
+            docs_raw.get("gst_certificate", norm_raw.get("gst_certificate", fallback["documents"]["gst_certificate"]))
+        ),
+        "cancelled_cheque": _to_bool(
+            docs_raw.get("cancelled_cheque", norm_raw.get("cancelled_cheque", fallback["documents"]["cancelled_cheque"]))
+        ),
+        "incorporation_cert": _to_bool(
+            docs_raw.get("incorporation_cert", norm_raw.get("incorporation_cert", fallback["documents"]["incorporation_cert"]))
+        ),
     }
-    missing_docs = [label for key, label in required_docs.items() if not bool(docs.get(key, False))]
-    stage_5_score = 15 - (5 * len(missing_docs))
-    if missing_docs:
-        msg = f"Missing mandatory attachment(s): {', '.join(missing_docs)}."
-        checks.append({"stage": "Document Completeness", "category": "Compliance Packet", "status": "WARN", "detail": msg})
-        pending_reasons.append(msg)
-    else:
-        checks.append({"stage": "Document Completeness", "category": "Compliance Packet", "status": "PASS", "detail": "All 3 statutory attachments verified."})
-
-    stage_scores = {
-        "Intake & Deduplication": max(0, stage_1_score),
-        "Risk Screening": max(0, stage_2_score),
-        "Tax Verification": max(0, stage_3_score),
-        "Bank Verification": max(0, stage_4_score),
-        "Document Completeness": max(0, stage_5_score),
-    }
-    readiness_score = sum(stage_scores.values())
-
-    # Final Decision Logic
-    if hard_reject_reasons:
-        final_status = "REJECTED"
-        summary_reason = " | ".join(hard_reject_reasons)
-    elif pending_reasons:
-        final_status = "PENDING"
-        summary_reason = " | ".join(pending_reasons)
-    else:
-        final_status = "APPROVED"
-        summary_reason = "All identity, tax, banking, and compliance controls passed."
-
-    email_draft = generate_vendor_communication(final_status, payload, checks, readiness_score)
-
     return {
-        "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        "vendor_id": vendor_id or "N/A",
-        "legal_name": legal_name or "N/A",
-        "country": country,
-        "decision": final_status,
-        "readiness_score": readiness_score,
-        "stage_scores": stage_scores,
-        "summary_reason": summary_reason,
-        "checks": checks,
-        "email_draft": email_draft,
+        "vendor_id": _clean_str(norm_raw.get("vendor_id"), fallback["vendor_id"]),
+        "legal_name": _clean_str(norm_raw.get("legal_name"), fallback["legal_name"]),
+        "contact_email": _clean_str(norm_raw.get("contact_email"), fallback["contact_email"]),
+        "country": (_clean_str(norm_raw.get("country"), fallback["country"]) or "IN").upper(),
+        "pan": _clean_str(norm_raw.get("pan"), fallback["pan"]).upper(),
+        "gstin": _clean_str(norm_raw.get("gstin"), fallback["gstin"]).upper(),
+        "bank_account_holder": _clean_str(norm_raw.get("bank_account_holder"), fallback["bank_account_holder"]),
+        "bank_account_number": _clean_str(norm_raw.get("bank_account_number"), fallback["bank_account_number"]).removesuffix(".0"),
+        "ifsc_code": _clean_str(norm_raw.get("ifsc_code"), fallback["ifsc_code"]).upper(),
+        "documents": merged_docs,
+        "watchlist_flag": _to_bool(norm_raw.get("watchlist_flag", fallback["watchlist_flag"])),
     }
 
 
-SAMPLE_SCENARIOS = {
-    "Happy Path — Verified Industrial Supplier (APPROVED)": {
-        "vendor_id": "VND-201",
-        "legal_name": "Apex Precision Components Private Limited",
-        "contact_email": "finance@apexprecision.in",
-        "country": "IN",
-        "pan": "AABCA4175E",
-        "gstin": "06AABCA4175E1Z5",
-        "bank_account_holder": "Apex Precision Components Pvt. Ltd.",
-        "bank_account_number": "50200048192011",
-        "ifsc_code": "HDFC0001234",
-        "documents": {
-            "gst_certificate": True,
-            "cancelled_cheque": True,
-            "incorporation_cert": True,
-        },
-        "watchlist_flag": False,
-    },
-    "Edge Case 1 — Beneficiary Bank Name Mismatch (REJECTED)": {
-        "vendor_id": "VND-202",
-        "legal_name": "Kaveri Industrial Logistics Pvt. Ltd.",
-        "contact_email": "accounts@kaverilogistics.in",
-        "country": "IN",
-        "pan": "AAECK8821M",
-        "gstin": "29AAECK8821M1Z2",
-        "bank_account_holder": "Ramesh Kumar Enterprises",
-        "bank_account_number": "309182736455",
-        "ifsc_code": "SBIN0004512",
-        "documents": {
-            "gst_certificate": True,
-            "cancelled_cheque": True,
-            "incorporation_cert": True,
-        },
-        "watchlist_flag": False,
-    },
-    "Edge Case 2 — PAN & GSTIN Cross-Mismatch + Bad Structure (REJECTED)": {
-        "vendor_id": "VND-203",
-        "legal_name": "NorthStar Packaging Solutions LLP",
-        "contact_email": "onboarding@northstarpack.in",
-        "country": "IN",
-        "pan": "AABCN9012D",
-        "gstin": "07ZZZZZ9999Z1Z9",
-        "bank_account_holder": "NorthStar Packaging Solutions LLP",
-        "bank_account_number": "918273645012",
-        "ifsc_code": "ICIC0000891",
-        "documents": {
-            "gst_certificate": True,
-            "cancelled_cheque": True,
-            "incorporation_cert": True,
-        },
-        "watchlist_flag": False,
-    },
-    "Edge Case 3 — Incomplete Compliance Packet (PENDING)": {
-        "vendor_id": "VND-204",
-        "legal_name": "Shivalik Polymer Works Pvt. Ltd.",
-        "contact_email": "compliance@shivalikpolymers.in",
-        "country": "IN",
-        "pan": "AAECS5540K",
-        "gstin": "03AAECS5540K1Z8",
-        "bank_account_holder": "Shivalik Polymer Works Pvt. Ltd.",
-        "bank_account_number": "004192837465",
-        "ifsc_code": "UTIB0000314",
-        "documents": {
-            "gst_certificate": True,
-            "cancelled_cheque": False,
-            "incorporation_cert": False,
-        },
-        "watchlist_flag": False,
-    },
-    "Edge Case 4 — Cross-Border / Non-IN Vendor Routing (PENDING)": {
-        "vendor_id": "VND-205",
-        "legal_name": "Bavaria Automation GmbH",
-        "contact_email": "ap@bavaria-automation.de",
-        "country": "DE",
-        "pan": "NA",
-        "gstin": "NA",
-        "bank_account_holder": "Bavaria Automation GmbH",
-        "bank_account_number": "DE89370400440532013000",
-        "ifsc_code": "COBADEFFXXX",
-        "documents": {
-            "gst_certificate": True,
-            "cancelled_cheque": True,
-            "incorporation_cert": True,
-        },
-        "watchlist_flag": False,
-    },
-}
+def extract_text_from_pdf(file_bytes: bytes) -> str:
+    try:
+        from pypdf import PdfReader
+    except ImportError as exc:
+        raise RuntimeError("Missing 'pypdf'. Install with: pip install pypdf") from exc
+
+    reader = PdfReader(io.BytesIO(file_bytes))
+    return "\n".join((page.extract_text() or "") for page in reader.pages)
+
+
+def extract_text_from_image(file_bytes: bytes) -> str:
+    try:
+        from PIL import Image, ImageOps
+        import pytesseract
+    except ImportError as exc:
+        raise RuntimeError("Missing 'pillow' or 'pytesseract'. Install with: pip install pillow pytesseract") from exc
+
+    default_tesseract = Path(r"C:\Program Files\Tesseract-OCR\tesseract.exe")
+    if default_tesseract.exists():
+        pytesseract.pytesseract.tesseract_cmd = str(default_tesseract)
+
+    img = Image.open(io.BytesIO(file_bytes))
+    img = ImageOps.grayscale(img)
+    return pytesseract.image_to_string(img)
+
+
+def _clean_field_value(raw_val: str) -> str:
+    stop_markers = [
+        r"\bRegistered\s+Office\s+Address\b",
+        r"\bContact\s+Email\b",
+        r"\bCountry\b",
+        r"\bPAN\b",
+        r"\bGSTIN\b",
+        r"\bBank\s+Name\b",
+        r"\bBank\s+Account\s+Number\b",
+        r"\bIFSC\s+Code\b",
+        r"\bEnclosed\s+Compliance\b",
+        r"\bDocuments\s*:",
+        r"\bSanctions\s*/\s*Watchlist\b",
+        r"\bWatchlist\s+Flag\b",
+        r"\bAuthorized\s+Signatory\b",
+        r"\bCategory\b",
+    ]
+    cleaned = raw_val
+    for marker in stop_markers:
+        cleaned = re.split(marker, cleaned, maxsplit=1, flags=re.IGNORECASE)[0]
+    return " ".join(cleaned.split()).strip(" ,.-:;")
+
+
+def _extract_single_vendor_from_block(block: str, fallback: dict) -> dict:
+    extracted: dict = {}
+
+    vid_m = re.search(r"\b(VND-\d+)\b", block, flags=re.IGNORECASE)
+    if vid_m:
+        extracted["vendor_id"] = vid_m.group(1).upper()
+
+    legal_m = re.search(
+        r"\b(?:Legal\s*(?:Entity\s*)?Name|Registered\s*(?:Company\s*)?Name|Company\s*Name|Vendor\s*Name)\b(?:\s*[:\-]\s*|\s+)(.+)",
+        block,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if legal_m:
+        extracted["legal_name"] = _clean_field_value(legal_m.group(1))
+
+    holder_m = re.search(
+        r"\b(?:Bank\s*Account\s*Holder|Account\s*Holder|Beneficiary\s*Name|Payee\s*Name)\b(?:\s*[:\-]\s*|\s+)(.+)",
+        block,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if holder_m:
+        extracted["bank_account_holder"] = _clean_field_value(holder_m.group(1))
+
+    other_patterns = {
+        "contact_email": r"\b(?:Contact\s*Email|E-?mail|Email)\b(?:\s*[:\-]\s*|\s+)([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})",
+        "country": r"\b(?:Country|Jurisdiction)\b(?:\s*[:\-]\s*|\s+)([A-Za-z]{2})\b",
+        "pan": r"\bPAN\b(?:\s*(?:No\.?|Number))?(?:\s*[:\-]\s*|\s+)([A-Za-z0-9]{10})\b",
+        "gstin": r"\bGSTIN\b(?:\s*(?:No\.?|Number))?(?:\s*[:\-]\s*|\s+)([A-Za-z0-9]{15})\b",
+        "bank_account_number": r"\b(?:Bank\s*Account\s*(?:Number|No\.?)|Account\s*(?:Number|No\.?)|IBAN)\b(?:\s*[:\-]\s*|\s+)([A-Za-z0-9]+)",
+        "ifsc_code": r"\b(?:IFSC\s*Code|IFSC|SWIFT|BIC)\b(?:\s*[:\-]\s*|\s+)([A-Za-z0-9]+)",
+    }
+    for field, pat in other_patterns.items():
+        m = re.search(pat, block, flags=re.IGNORECASE)
+        if m:
+            extracted[field] = m.group(1).strip()
+
+    if not extracted.get("contact_email"):
+        em = re.search(r"\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b", block)
+        if em:
+            extracted["contact_email"] = em.group(1)
+
+    if not extracted.get("pan"):
+        pm = re.search(r"\b([A-Z]{5}[0-9]{4}[A-Z])\b", block.upper())
+        if pm:
+            extracted["pan"] = pm.group(1)
+
+    if not extracted.get("gstin"):
+        gm = re.search(r"\b([0-9]{2}[A-Z]{5}[0-9]{4}[A-Z][1-9A-Z]Z[0-9A-Z])\b", block.upper())
+        if gm:
+            extracted["gstin"] = gm.group(1)
+
+    if not extracted.get("ifsc_code"):
+        im = re.search(r"\b([A-Z]{4}0[A-Z0-9]{6})\b", block.upper())
+        if im:
+            extracted["ifsc_code"] = im.group(1)
+
+    if not extracted.get("bank_account_number"):
+        gstin_val = extracted.get("gstin", "")
+        for num in re.findall(r"\b(\d{9,18})\b", block):
+            if num not in gstin_val:
+                extracted["bank_account_number"] = num
+                break
+
+    lower_b = block.lower()
+    docs = {}
+    gst_m = re.search(r"\bgst\s*[:=]\s*(yes|no|true|false)\b", lower_b)
+    chq_m = re.search(r"\bcheque\s*[:=]\s*(yes|no|true|false)\b", lower_b)
+    inc_m = re.search(r"\bincorporation\s*[:=]\s*(yes|no|true|false)\b", lower_b)
+    if gst_m:
+        docs["gst_certificate"] = gst_m.group(1) in {"yes", "true"}
+    if chq_m:
+        docs["cancelled_cheque"] = chq_m.group(1) in {"yes", "true"}
+    if inc_m:
+        docs["incorporation_cert"] = inc_m.group(1) in {"yes", "true"}
+    if docs:
+        extracted["documents"] = docs
+
+    wl_m = re.search(r"\bwatchlist\s*flag\s*[:=\-]\s*(yes|no|true|false)\b", lower_b)
+    if wl_m:
+        extracted["watchlist_flag"] = wl_m.group(1) in {"yes", "true"}
+
+    return normalize_payload(extracted, fallback)
+
+
+def parse_text_records(text: str, fallback: dict) -> list[dict]:
+    matches = list(re.finditer(r"\bVND-\d+\b", text, flags=re.IGNORECASE))
+    if len(matches) <= 1:
+        return [_extract_single_vendor_from_block(text, fallback)]
+
+    records = []
+    seen = set()
+    for i, m in enumerate(matches):
+        start = m.start()
+        end = matches[i + 1].start() if i + 1 < len(matches) else len(text)
+        rec = _extract_single_vendor_from_block(text[start:end], fallback)
+        vid = rec.get("vendor_id", "")
+        if vid and vid not in seen:
+            seen.add(vid)
+            records.append(rec)
+    return records
+
+
+def parse_uploaded_file(uploaded_file, fallback: dict) -> tuple[dict, str, str]:
+    suffix = Path(uploaded_file.name).suffix.lower()
+    raw_bytes = uploaded_file.getvalue()
+    file_tag = re.sub(r"[^A-Za-z0-9_]+", "_", uploaded_file.name)
+
+    if suffix in {".xlsx", ".xls"}:
+        excel_file = pd.ExcelFile(io.BytesIO(raw_bytes))
+        df = pd.read_excel(excel_file, sheet_name=excel_file.sheet_names[0], dtype=str)
+    elif suffix == ".csv":
+        df = pd.read_csv(io.BytesIO(raw_bytes), dtype=str)
+    elif suffix == ".json":
+        obj = json.loads(raw_bytes.decode("utf-8"))
+        if not isinstance(obj, dict):
+            raise ValueError("JSON root must be an object.")
+        return normalize_payload(obj, fallback), f"Loaded JSON `{uploaded_file.name}`.", ""
+    elif suffix == ".pdf":
+        text = extract_text_from_pdf(raw_bytes)
+        if not text.strip():
+            raise ValueError("No text could be extracted from the PDF.")
+        records = parse_text_records(text, fallback)
+        idx = 0
+        if len(records) > 1:
+            idx = st.selectbox(
+                "Select vendor record from PDF:",
+                options=list(range(len(records))),
+                format_func=lambda i: f"{records[i]['vendor_id']} - {records[i]['legal_name']}",
+                key=f"pdf_rec_{file_tag}",
+            )
+        return records[idx], f"Extracted {len(records)} record(s) from PDF `{uploaded_file.name}`.", text
+    elif suffix in {".png", ".jpg", ".jpeg", ".webp"}:
+        ocr_text = extract_text_from_image(raw_bytes)
+        if not ocr_text.strip():
+            raise ValueError("OCR could not read text from the image.")
+        records = parse_text_records(ocr_text, fallback)
+        return records[0], f"Extracted fields via OCR from image `{uploaded_file.name}`.", ocr_text
+    else:
+        raise ValueError(f"Unsupported file format '{suffix}'.")
+
+    if df.empty:
+        raise ValueError("Uploaded file has no rows.")
+
+    row_idx = 0
+    if len(df) > 1:
+        row_idx = st.selectbox(
+            "Select vendor row:",
+            options=list(range(len(df))),
+            format_func=lambda i: f"Row {i + 1} - {df.iloc[i].get('vendor_id', f'Record {i + 1}')} ({df.iloc[i].get('legal_name', '')})",
+            key=f"row_{file_tag}",
+        )
+    return normalize_payload(df.iloc[row_idx].dropna().to_dict(), fallback), f"Loaded Row {row_idx + 1} from `{uploaded_file.name}`.", ""
+
+
+st.markdown(
+    """
+    <div class="vg-header">
+        <h2>VendorGate — Automated Vendor Onboarding & Compliance</h2>
+        <p>5-Stage Tax, Banking & Risk Verification Pipeline</p>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+total_runs = len(st.session_state.run_history)
+approved_cnt = sum(1 for r in st.session_state.run_history if r.get("decision") == "APPROVED")
+pending_cnt = sum(1 for r in st.session_state.run_history if r.get("decision") == "PENDING")
+rejected_cnt = sum(1 for r in st.session_state.run_history if r.get("decision") == "REJECTED")
+
+m1, m2, m3, m4 = st.columns(4)
+m1.metric("Evaluated", total_runs)
+m2.metric("Approved", approved_cnt)
+m3.metric("Pending", pending_cnt)
+m4.metric("Rejected", rejected_cnt)
+
+left_col, right_col = st.columns([1.0, 1.15], gap="large")
+
+with left_col:
+    with st.container(border=True):
+        st.subheader("1. Vendor Intake Packet")
+
+        uploaded_file = st.file_uploader(
+            "Upload CSV, XLSX, JSON, PDF, or Image",
+            type=["csv", "xlsx", "xls", "json", "pdf", "png", "jpg", "jpeg", "webp"],
+        )
+
+        base_data = {
+            **DEFAULT_BASE_DATA,
+            "documents": dict(DEFAULT_BASE_DATA["documents"]),
+        }
+        extracted_text = ""
+
+        if uploaded_file is not None:
+            try:
+                base_data, info_msg, extracted_text = parse_uploaded_file(uploaded_file, base_data)
+                st.success(info_msg)
+                if Path(uploaded_file.name).suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}:
+                    st.image(uploaded_file, caption="Uploaded Image", use_container_width=True)
+                if extracted_text:
+                    with st.expander("View Extracted Text"):
+                        st.text(extracted_text)
+            except Exception as exc:
+                st.error(f"File load error: {exc}")
+
+        form_key = f"vendor_form_{base_data.get('vendor_id', 'empty')}_{uploaded_file.name if uploaded_file else 'none'}"
+        with st.form(form_key):
+            c1, c2 = st.columns(2)
+            vendor_id = c1.text_input("Vendor ID", value=str(base_data.get("vendor_id", "")))
+            country = c2.text_input("Country (ISO)", value=str(base_data.get("country", "IN")))
+
+            legal_name = st.text_input("Legal Entity Name", value=str(base_data.get("legal_name", "")))
+            contact_email = st.text_input("Contact Email", value=str(base_data.get("contact_email", "")))
+
+            c3, c4 = st.columns(2)
+            pan = c3.text_input("PAN", value=str(base_data.get("pan", "")))
+            gstin = c4.text_input("GSTIN", value=str(base_data.get("gstin", "")))
+
+            bank_holder = st.text_input("Bank Account Holder", value=str(base_data.get("bank_account_holder", "")))
+            c5, c6 = st.columns(2)
+            account_num = c5.text_input("Account / IBAN", value=str(base_data.get("bank_account_number", "")))
+            ifsc_code = c6.text_input("IFSC / SWIFT", value=str(base_data.get("ifsc_code", "")))
+
+            docs_data = base_data.get("documents") or {}
+            d1, d2, d3 = st.columns(3)
+            doc_gst = d1.checkbox("GST / Tax Cert", value=bool(docs_data.get("gst_certificate", False)))
+            doc_cheque = d2.checkbox("Cheque / Bank Proof", value=bool(docs_data.get("cancelled_cheque", False)))
+            doc_inc = d3.checkbox("Incorporation Cert", value=bool(docs_data.get("incorporation_cert", False)))
+
+            watchlist_flag = st.checkbox("Watchlist / Sanctions Hit", value=bool(base_data.get("watchlist_flag", False)))
+
+            submitted = st.form_submit_button("Run Verification", type="primary", use_container_width=True)
+
+with right_col:
+    with st.container(border=True):
+        st.subheader("2. Live Execution & Decision")
+
+        if submitted:
+            payload = {
+                "vendor_id": vendor_id,
+                "legal_name": legal_name,
+                "contact_email": contact_email,
+                "country": country,
+                "pan": pan,
+                "gstin": gstin,
+                "bank_account_holder": bank_holder,
+                "bank_account_number": account_num,
+                "ifsc_code": ifsc_code,
+                "documents": {
+                    "gst_certificate": doc_gst,
+                    "cancelled_cheque": doc_cheque,
+                    "incorporation_cert": doc_inc,
+                },
+                "watchlist_flag": watchlist_flag,
+            }
+
+            final_result: dict = {}
+            with st.status("Executing 5-stage pipeline...", expanded=True) as status_box:
+                for step in stream_vendor_evaluation(
+                    payload,
+                    prior_runs=st.session_state.run_history,
+                    gemini_api_key=get_gemini_api_key(),
+                ):
+                    if not step.get("done"):
+                        s_idx = step["stage_index"]
+                        s_name = step["stage_name"]
+                        s_checks = step["stage_checks"]
+                        bad_items = [c for c in s_checks if str(c.get("status", "")).upper() != "PASS"]
+                        if bad_items:
+                            summary_bits = "; ".join(f"[{c['status']}] {c['category']}: {c['detail']}" for c in bad_items)
+                            st.write(f"Stage {s_idx}/5 — {s_name}: {summary_bits}")
+                        else:
+                            st.write(f"Stage {s_idx}/5 — {s_name}: PASS")
+                    else:
+                        final_result = step["result"]
+
+                status_box.update(
+                    label=f"Finished — {final_result.get('decision', 'DONE')}",
+                    state="complete",
+                    expanded=False,
+                )
+
+            if final_result:
+                st.session_state.run_history.insert(0, final_result)
+                persist_history()
+                st.rerun()
+
+        if st.session_state.run_history:
+            latest = st.session_state.run_history[0]
+            decision = str(latest.get("decision", "")).upper()
+            reason = latest.get("summary_reason", "")
+            banner_msg = f"**{decision}** — {latest.get('vendor_id', 'N/A')} ({latest.get('legal_name', 'N/A')}): {reason}"
+
+            if decision == "APPROVED":
+                st.success(banner_msg)
+            elif decision == "PENDING":
+                st.warning(banner_msg)
+            else:
+                st.error(banner_msg)
+
+            checks_list = latest.get("checks", [])
+            if isinstance(checks_list, list) and checks_list:
+                st.markdown("**Rule Audit Log**")
+                st.dataframe(pd.DataFrame(checks_list), use_container_width=True, hide_index=True)
+
+            if latest.get("email_draft"):
+                st.text_area("Generated Vendor Email", value=latest["email_draft"], height=185)
+        else:
+            st.info("Upload a file or enter details on the left, then click **Run Verification**.")
+
+st.divider()
+
+with st.container(border=True):
+    h_left, h_mid, h_right = st.columns([2.2, 1.0, 1.0])
+    with h_left:
+        st.subheader("3. Run History & Audit Trail")
+
+    if st.session_state.run_history:
+        with h_mid:
+            export_df = pd.DataFrame(_format_history_rows(st.session_state.run_history))
+            st.download_button(
+                "Export CSV",
+                data=export_df.to_csv(index=False).encode("utf-8"),
+                file_name="vendorgate_run_history.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+        with h_right:
+            if st.button("Clear History", use_container_width=True):
+                st.session_state.run_history = []
+                persist_history()
+                st.rerun()
+
+    if st.session_state.run_history:
+        st.dataframe(pd.DataFrame(_format_history_rows(st.session_state.run_history)), use_container_width=True, hide_index=True)
+    else:
+        st.caption("No runs recorded yet.")
+
+with st.expander("4. Decision Policy, Rules & Assumptions", expanded=False):
+    st.markdown("**Verification Stages**")
+    st.dataframe(pd.DataFrame(POLICY_STAGES), use_container_width=True, hide_index=True)
+
+    st.markdown("**Decision Matrix**")
+    st.dataframe(pd.DataFrame(DECISION_POLICY_TABLE), use_container_width=True, hide_index=True)
+
+    st.markdown("**Assumptions & Limitations**")
+    for note in ASSUMPTIONS_AND_LIMITATIONS:
+        st.markdown(f"- {note}")
