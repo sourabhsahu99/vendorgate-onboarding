@@ -57,10 +57,6 @@ DEFAULT_BASE_DATA = {
     "watchlist_flag": False,
 }
 
-APP_DIR = Path(__file__).resolve().parent
-HISTORY_JSON_FILE = APP_DIR / "runs_history.json"
-LEGACY_CSV_FILE = APP_DIR / "runs_log.csv"
-
 
 def get_gemini_api_key() -> str:
     env_key = os.getenv("GEMINI_API_KEY", "").strip()
@@ -88,33 +84,12 @@ def _format_history_rows(history: list[dict]) -> list[dict]:
     ]
 
 
-def _load_history_from_disk() -> list[dict]:
-    if HISTORY_JSON_FILE.exists():
-        try:
-            data = json.loads(HISTORY_JSON_FILE.read_text(encoding="utf-8"))
-            if isinstance(data, list):
-                return [item for item in data if isinstance(item, dict)]
-        except Exception:
-            pass
-    return []
-
-
 if "run_history" not in st.session_state:
-    st.session_state.run_history = _load_history_from_disk()
+    st.session_state.run_history = []
 
 
 def persist_history():
-    if st.session_state.run_history:
-        HISTORY_JSON_FILE.write_text(
-            json.dumps(st.session_state.run_history, indent=2, default=str),
-            encoding="utf-8",
-        )
-        pd.DataFrame(_format_history_rows(st.session_state.run_history)).to_csv(LEGACY_CSV_FILE, index=False)
-    else:
-        if HISTORY_JSON_FILE.exists():
-            HISTORY_JSON_FILE.unlink()
-        if LEGACY_CSV_FILE.exists():
-            LEGACY_CSV_FILE.unlink()
+    return
 
 
 def _to_bool(val) -> bool:
